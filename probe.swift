@@ -1,23 +1,44 @@
 import AppKit
 let fm = FileManager.default
+let app=NSApplication.shared
 let base = URL(fileURLWithPath:CommandLine.arguments[1])
 let target = base.appendingPathComponent("Probe.app")
 var first: NSRunningApplication?
 func start(_ name:String) {
-    let c = NSWorkspace.OpenConfiguration()
-    c.createsNewApplicationInstance = false
-    c.activates = false
-    c.environment = ["CODEX_HOME":base.appendingPathComponent(name).path,"CODEX_ELECTRON_USER_DATA_PATH":base.appendingPathComponent(name+"Data").path]
+    let c=WindowFocus.configuration(["CODEX_HOME":base.appendingPathComponent(name).path,"CODEX_ELECTRON_USER_DATA_PATH":base.appendingPathComponent(name+"Data").path])
     if name=="B" { c.environment["REFUSE"]="1" }
     NSWorkspace.shared.openApplication(at:target,configuration:c) { p,e in
         guard let p else {print(e!);exit(1)}
         if name=="A" {
             first=p
             DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
-                afterExit(p){ok in
-                    precondition(ok && p.isTerminated)
-                    start("B")
+                start("Fast")
+            }
+            return
+        }
+        if name=="Fast" {
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                guard let original=first else{exit(1)}
+                precondition(p.processIdentifier != original.processIdentifier)
+                func step(_ i:Int) {
+                    let dest=i%2==0 ? p:original
+                    var cancelled=false
+                    WindowFocus.bringForward(i%2==0 ? original:p,valid:{!cancelled}) {_ in fatalError("stale activation completed")}
+                    cancelled=true
+                    WindowFocus.bringForward(dest,valid:{true}) {ok in
+                        guard ok,!p.isTerminated,!original.isTerminated else{print("focus missing",i);exit(4)}
+                        if i<5 {step(i+1);return}
+                        print("verified six offline focus changes, both processes retained")
+                        afterExit(p){ok in
+                            precondition(ok && !original.isTerminated)
+                            afterExit(original){ok in
+                                precondition(ok && original.isTerminated)
+                                start("B")
+                            }
+                        }
+                    }
                 }
+                step(0)
             }
             return
         }
@@ -34,5 +55,5 @@ func start(_ name:String) {
     }
 }
 start("A")
-DispatchQueue.main.asyncAfter(deadline:.now()+10){exit(2)}
+DispatchQueue.main.asyncAfter(deadline:.now()+32){exit(2)}
 RunLoop.main.run()

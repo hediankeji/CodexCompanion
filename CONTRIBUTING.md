@@ -1,6 +1,6 @@
 # 开发与贡献
 
-使用 macOS 14 或更高版本，安装 Xcode Command Line Tools。所有命令从仓库根目录执行。
+使用 macOS 13 或更高版本，安装 Xcode Command Line Tools。所有命令从仓库根目录执行。
 
 ## 在临时目录中构建和测试
 
@@ -10,9 +10,9 @@ bash build.sh
 bash test.sh
 ```
 
-测试包含模拟项目合并与回滚、工作区身份匹配、任务锁识别，以及通过临时 macOS 应用验证正常退出和取消退出。最后一项需要图形登录会话。测试不需要提供真实登录凭证。测试完成后可移除本次生成的临时构建目录。
+项目导入测试需要已安装支持 project/list 和 project/import 的官方桌面客户端。测试包含模拟项目合并与回滚、工作区身份匹配、任务锁识别，以及通过临时 macOS 应用验证正常退出和取消退出。最后一项需要图形登录会话。测试不需要提供真实登录凭证。测试完成后可移除本次生成的临时构建目录。
 
-可选的 `python3 validate.py` 需要可执行的 `codex`、本机已初始化的兼容历史库和默认位置的开发版助手。脚本读取本机表结构，在临时目录用合成对话验证历史共享协议。请先查看脚本，勿在生产数据上尝试修改数据库。
+可选的 `python3 validate.py` 需要可执行的 `codex`、本机已初始化的兼容历史库和开发版助手（可沿用上面的 OUTPUT_DIR）。脚本读取本机表结构，在临时目录用合成对话验证独立同步、占用重试和旧版历史共享协议。请先查看脚本，勿在生产数据上尝试修改数据库。
 
 ## 代码导航
 
@@ -22,7 +22,8 @@ bash test.sh
 | Dashboard.swift、Panel.swift | SwiftUI 面板、账号卡片和菜单 |
 | Display.swift、Quota.swift、Reading.swift | 展示身份、读取额度和解析缓存 |
 | FastWindow.swift | 独立进程、目录核验和任务检测 |
-| Library.swift、Projects.swift、History.swift | 共享链接、项目设置事务、历史预览与接续 |
+| Library.swift、Projects.swift、History.swift | 旧版共享链接、官方项目导入、侧栏设置事务、历史预览与接续 |
+| SessionSync.swift | 增量会话同步、变更检测、占用重试和冲突保护 |
 
 ## 打包
 

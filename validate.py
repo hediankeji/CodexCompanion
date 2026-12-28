@@ -46,7 +46,17 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ('turn_metadata_1.sqlite',):
         with sqlite3.connect(a/name) as db:db.execute("create table if not exists demo (id int)")
         db.close()
-    tool=Path.home()/'Applications/Codex 多账号助手.app/Contents/MacOS/Companion'
+    tool=Path(os.environ.get("OUTPUT_DIR",Path.home()/"Applications"))/'Codex 多账号助手.app/Contents/MacOS/Companion'
+    e=Path(tmp)/"E"
+    e.mkdir()
+    call(e,"thread/list",{})
+    subprocess.run([tool,"--independent-fixture",tmp],check=True)
+    assert tid in [x["id"] for x in call(e,"thread/list",dict(useStateDbOnly=True))["data"]]
+    assert "hello-companion" in str(call(e,"thread/read",dict(threadId=tid,includeTurns=True)))
+    assert call(e,"thread/resume",dict(threadId=tid))["thread"]["id"]==tid
+    with sqlite3.connect(e/"state_5.sqlite") as db:
+        assert db.execute("SELECT creator_account_id,creator_user_id FROM threads WHERE id=?",(tid,)).fetchone()==("test-A","test-1")
+    print("independent: list, read, resume and original creator verified")
     subprocess.run([tool,'--fixture',tmp],check=True)
     print('A',len(call(a,'thread/list',dict(useStateDbOnly=True,sourceKinds=['vscode'],modelProviders=['openai']))['data']))
     print('list', len(call(b,'thread/list',dict(useStateDbOnly=True,sourceKinds=['vscode'],modelProviders=['openai']))['data']))

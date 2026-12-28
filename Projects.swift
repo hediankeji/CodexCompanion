@@ -1,7 +1,7 @@
 import Foundation
 import SQLite3
 
-// Only the desktop project preferences are exchanged. The owner and local host
+// Project catalog and desktop preferences are separate. Owner and local host
 // keys are resolved in each environment, never copied between accounts.
 private typealias Object = [String:Any]
 private let sidebar = "unified-sidebar-project-order-v1"
@@ -89,8 +89,99 @@ private final class Store {
 }
 
 enum ProjectSync {
-    static func merge(_ source:[URL],into dest:URL,backup:URL=Library.backups,showLocal:Bool=false,allowed:()->Bool)throws->(Int,Int) {
-        guard allowed() else {throw Notice("请先退出目标客户端。")}
+    struct NativeProject {
+        let id:String,name:String,paths:[String]
+        var roots:Set<String> {Set(paths.map{URL(fileURLWithPath:$0).standardizedFileURL.path})}
+        init(_ row:[String:Any])throws {
+            guard let id=row["id"] as? String,!id.isEmpty,
+                  let name=row["name"] as? String,!name.isEmpty,
+                  let roots=row["roots"] as? [[String:String]],!roots.isEmpty,
+                  roots.allSatisfy({$0["path"]?.hasPrefix("/")==true})
+            else {throw Notice("官方项目记录格式发生变化。")}
+            self.id=id;self.name=name;paths=roots.compactMap{$0["path"]}
+        }
+    }
+    static func catalog(_ home:URL,allowed:()->Bool)throws->[NativeProject] {
+        var result=[NativeProject](),cursor:String?,seen=Set<String>()
+        repeat {
+            guard allowed(),let page=Quota.request(home,method:"project/list",cursor:cursor),
+                  let rows=page["data"] as? [Object] else {throw Notice("无法读取官方项目列表，请确认客户端已初始化。")}
+            result += try rows.map(NativeProject.init)
+            cursor=page["nextCursor"] as? String
+            if let cursor,!seen.insert(cursor).inserted {throw Notice("官方项目分页异常。")}
+        } while cursor != nil
+        return result
+    }
+    // The desktop's legacy IDs are idempotency keys. App-server IDs are local
+    // to the destination and must be obtained there, even for identical paths.
+    static func synchronize(_ source:URL,into dest:URL,backup:URL=Library.backups,allowed:()->Bool)throws->(Int,Int,Int) {
+        guard source != dest,allowed() else {throw Notice("目标窗口已变化。")}
+        for home in [source,dest] {
+            let file=home.appendingPathComponent("state_5.sqlite")
+            guard file.resolvingSymlinksInPath().path==file.path,fm.fileExists(atPath:file.path)
+            else {throw Notice("需要已经初始化的独立项目库。")}
+        }
+        let incoming=try catalog(source,allowed:allowed)
+        var actual=try catalog(dest,allowed:allowed)
+        let src=try Store(source,write:false).load()
+        let dst=try Store(dest,write:false).load()
+        let records=src[projects] as? [String:Object] ?? [:]
+        let existing=dst[projects] as? [String:Object] ?? [:]
+        let excluded=Set(dst[ungrouped] as? [String] ?? [])
+        let sourceLinks=src[links] as? [String:Object] ?? [:]
+        let targetLinks=dst[links] as? [String:Object] ?? [:]
+        let localHosts=src[hosts] as? [String:String] ?? [:]
+        let targetHosts=dst[hosts] as? [String:String] ?? [:]
+        let file=dest.appendingPathComponent("state_5.sqlite")
+        let eligible=Set(try LocalThread.query(file,"SELECT id FROM threads WHERE project_id IS NULL AND archived=0").map{$0[0]})
+        let sourceDB=source.appendingPathComponent("state_5.sqlite")
+        let membership=try LocalThread.query(sourceDB,"SELECT id,project_id FROM threads WHERE project_id IS NOT NULL AND archived=0")
+        func legacy(_ project:NativeProject,_ records:[String:Object])->String? {
+            records.first{row in
+                guard let paths=row.value["rootPaths"] as? [String],paths.allSatisfy({$0.hasPrefix("/")}) else{return false}
+                return Set(paths.map{URL(fileURLWithPath:$0).standardizedFileURL.path})==project.roots
+            }?.key
+        }
+        var imported=0
+        for project in incoming where !actual.contains(where:{$0.roots==project.roots}) {
+            guard allowed() else {throw Notice("目标窗口已变化。")}
+            let from=legacy(project,records),to=legacy(project,existing)
+            let key=to ?? from ?? "companion-"+project.id
+            var ids=Set(membership.filter{$0[1]==project.id}.map{$0[0]})
+            if let from {
+                for (tid,link) in sourceLinks where link["projectKind"] as? String=="local" && link["projectId"] as? String==from {
+                    ids.insert(tid)
+                }
+            }
+            let threads=ids.filter { tid in
+                guard eligible.contains(tid),!excluded.contains(tid),UUID(uuidString:tid) != nil,
+                      (localHosts[tid] ?? "local")=="local",(targetHosts[tid] ?? "local")=="local" else{return false}
+                guard let link=targetLinks[tid] else{return true}
+                return to != nil && link["projectKind"] as? String=="local" && link["projectId"] as? String==to
+            }
+            if imported==0 {
+                try Library.mkdir(backup)
+                try Library.snapshot(file,backup.appendingPathComponent("BeforeProjects-"+UUID().uuidString+".sqlite"))
+            }
+            let params:Object=["name":project.name,"roots":project.paths.map{["path":$0]},
+                               "threads":threads.sorted(),"idempotencyKey":key]
+            guard allowed(),let row=Quota.request(dest,method:"project/import",project:params)?["project"] as? Object,
+                  let added=try? NativeProject(row),added.roots==project.roots else {
+                throw Notice("官方客户端未确认导入「"+project.name+"」，可稍后重试。")
+            }
+            actual.append(added);imported+=1
+        }
+        if imported>0 {actual=try catalog(dest,allowed:allowed)}
+        var ids=[Set<String>:String]()
+        for project in actual where ids[project.roots]==nil {ids[project.roots]=project.id}
+        guard incoming.allSatisfy({ids[$0.roots] != nil}) else {throw Notice("官方项目列表回读不完整，请稍后重试。")}
+        _=try merge([source],into:dest,backup:backup,showLocal:true,native:ids,allowed:allowed)
+        let count=try LocalThread.query(file,"SELECT COUNT(*) FROM threads JOIN projects ON threads.project_id=projects.id WHERE threads.archived=0")
+        return (actual.count,Int(count.first?.first ?? "") ?? 0,imported)
+    }
+
+    static func merge(_ source:[URL],into dest:URL,backup:URL=Library.backups,showLocal:Bool=false,native:[Set<String>:String]?=nil,allowed:()->Bool)throws->(Int,Int) {
+        guard allowed() else {throw Notice("目标窗口状态已变化。")}
         guard fm.fileExists(atPath:dest.appendingPathComponent(dbName).path) else{return (0,0)}
         let out=try Store(dest,write:true)
         let before=try out.load()
@@ -113,6 +204,7 @@ enum ProjectSync {
             for (id,p) in records {
                 guard p["id"] as? String==id,let paths=p["rootPaths"] as? [String],!paths.isEmpty,paths.allSatisfy({$0.hasPrefix("/")}) else{continue}
                 let normalized=Set(paths.map{URL(fileURLWithPath:$0).standardizedFileURL.path})
+                if let native,native[normalized]==nil {continue}
                 let same=local.first{ entry in
                     Set((entry.value["rootPaths"] as? [String] ?? []).map{URL(fileURLWithPath:$0).standardizedFileURL.path})==normalized
                 }?.key
@@ -124,7 +216,8 @@ enum ProjectSync {
                 } else if destID==id,let newer=p["updatedAt"] as? Double,let older=local[id]?["updatedAt"] as? Double,newer>older,let name=p["name"] as? String {
                     local[id]?["name"]=name;local[id]?["updatedAt"]=newer
                 }
-                if destMap[destID]==nil,let appID=aliases[id] {destMap[destID]=appID}
+                if let appID=native?[normalized] {destMap[destID]=appID}
+                else if destMap[destID]==nil,let appID=aliases[id] {destMap[destID]=appID}
             }
             guard !ids.isEmpty else{continue}
             let incoming=(src[order] as? [String] ?? []).compactMap{ids[$0]}
@@ -180,7 +273,7 @@ enum ProjectSync {
             try Library.mkdir(backup)
             let save=backup.appendingPathComponent("Projects-"+UUID().uuidString+".json")
             try Data(try encoded(["target":dest.lastPathComponent,"before":before,"after":data]).utf8).write(to:save,options:.atomic)
-            guard allowed() else{throw Notice("客户端已重新启动，已取消写入。")}
+            guard allowed() else{throw Notice("目标窗口已变化，已取消写入。")}
             try out.save(data,before)
         }
         return (local.count,assignments.count)
@@ -239,6 +332,20 @@ extension ProjectSync {
         let backups=try fm.contentsOfDirectory(atPath:archive.path)
         precondition(backups.count==3) // one cancelled attempt and two successful writes
         print("project filters, project merge, rollback, host remapping and idempotence passed")
+        // The legacy settings already contain both projects. The real target
+        // catalog is empty and must acquire its own ID exactly once.
+        let args:Object=["name":"one","roots":[["path":"/demo/one"]],"idempotencyKey":"one"]
+        guard let original=Quota.request(a,method:"project/import",project:args)?["project"] as? Object,
+              let originID=original["id"] as? String,
+              Quota.request(b,method:"project/list") != nil else{throw Notice("project fixture init")}
+        let created=try synchronize(a,into:b,backup:archive){true}
+        let again=try synchronize(a,into:b,backup:archive){true}
+        precondition(created==(1,0,1) && again==(1,0,0))
+        let confirmed=try catalog(b){true}
+        let actual=try Store(b,write:false).load()[mapping] as? [String:[String:String]]
+        precondition(confirmed.count==1 && confirmed[0].id != originID)
+        precondition(actual?["local:"+b.path]?["one"]==confirmed[0].id)
+        print("verified CLI import, target-local mapping, readback and repeat sync")
     }
     #endif
 }

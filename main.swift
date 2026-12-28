@@ -1,5 +1,13 @@
 import AppKit
 
+func activateCompanion() {
+    if #available(macOS 14, *) {
+        NSApp.activate()
+    } else {
+        NSApp.activate(ignoringOtherApps:true)
+    }
+}
+
 let fm = FileManager.default
 let root = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/CodexCompanion")
 let bundle = "com.openai.codex"
@@ -36,7 +44,17 @@ final class Helper:NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastRefresh:String?
     var summary:String?
     var progress = ""
-    var shareRequested=false
+    let syncCache=SessionSync.Cache(file:root.appendingPathComponent("Sync/cache-v1.json"))
+    let retryQueue=RetryQueue(defaults:prefs)
+    let syncQueue=DispatchQueue(label:"local.waiting.companion.sync",qos:.utility)
+    private let tokenLock=NSLock()
+    private var generation=UUID()
+    var syncToken:UUID {
+        get {tokenLock.withLock{generation}}
+        set {tokenLock.withLock{generation=newValue}}
+    }
+    var syncSummary:String?,syncDetail:String?
+    var syncWarning=false
     var quotaNotes=[String:String]()
     var quotaID:String?
     var cancelQuota=false
@@ -51,11 +69,47 @@ final class Helper:NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps:true)
         panel?.makeKeyAndOrderFront(nil)
     }
+    var focusTicket=UUID()
+    var opening=[String:UUID]()
     var busy = false
     let menu = NSMenu()
     var clients:[NSRunningApplication] { NSRunningApplication.runningApplications(withBundleIdentifier:bundle).filter{ !$0.isTerminated } }
     func instance(_ label:String) -> NSRunningApplication? {
         clients.first { identity($0) == prefs.string(forKey:label) }
+    }
+    // Reassociate windows after an external restart only when both directories match.
+    func recoverWindows() {
+        let known=Profile.visible
+        let candidates=clients.filter{app in
+            app.bundleURL?.path==client.path && !known.contains{p in
+                [p.id,"fast."+p.id].contains{prefs.string(forKey:$0)==identity(app)}
+            }
+        }
+        for app in candidates {
+            DispatchQueue.global(qos:.utility).async {
+                for p in known {
+                    for fast in [false,true] {
+                        let key=fast ? "fast."+p.id:p.id
+                        let home=fast ? p.fastHome:p.home
+                        let desktop=fast ? root.appendingPathComponent("Desktop-Fast-"+p.id) :
+                            (p.id=="A" ? root.deletingLastPathComponent().appendingPathComponent("Codex"):root.appendingPathComponent("Desktop-"+p.id))
+                        guard fm.fileExists(atPath:desktop.path),WindowFocus.owns(app.processIdentifier,desktop.path,home) else{continue}
+                        DispatchQueue.main.async {
+                            guard !app.isTerminated,self.clients.contains(app),
+                                  !self.clients.contains(where:{identity($0)==prefs.string(forKey:key)}) else{return}
+                            prefs.set(identity(app),forKey:key)
+                            if fast {prefs.set(true,forKey:"preferFast."+p.id)}
+                            self.update()
+                        }
+                        return
+                    }
+                }
+            }
+        }
+    }
+    @objc func windowLaunched(_ n:Notification) {
+        guard (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier==bundle else{return}
+        DispatchQueue.main.asyncAfter(deadline:.now()+5){self.recoverWindows()}
     }
     func applicationDidFinishLaunching(_ n:Notification) {
         let main = NSMenu()
@@ -83,6 +137,9 @@ final class Helper:NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(update),name:event,object:nil)
         }
         NotificationCenter.default.addObserver(self,selector:#selector(update),name:NSApplication.didBecomeActiveNotification,object:nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(windowLaunched(_:)),name:NSWorkspace.didLaunchApplicationNotification,object:nil)
+        recoverWindows()
+        scheduleRetry()
         showPanel()
     }
     @objc func update() {
@@ -98,11 +155,18 @@ final class Helper:NSObject, NSApplicationDelegate, NSMenuDelegate {
         row("显示助手窗口",#selector(showPanel))
         row(dashboard.message)
         for p in Profile.visible {
-            row(p.displayName+(fastInstance(p.id)==nil ? "":" · 快切"),busy ? nil : #selector(choose(_:)))
+            row(p.displayName+(fastInstance(p.id)==nil ? "":" · 快切"),#selector(choose(_:)))
             menu.items.last?.representedObject=p.id
             menu.items.last?.state=instance(p.id)==nil ? .off : .on
         }
         menu.addItem(.separator())
+        let direct=NSMenu()
+        for p in Profile.visible {
+            let item=direct.addItem(withTitle:p.nickname,action:#selector(onlySwitch(_:)),keyEquivalent:"")
+            item.target=self;item.representedObject=p.id
+        }
+        menu.addItem(withTitle:"仅切换，不同步",action:nil,keyEquivalent:"").submenu=direct
+        row("同步项目和会话",busy ? nil : #selector(manualSync))
         row("查看历史并接续工作…",#selector(history))
         row("编辑交接笔记…",#selector(note))
         row("复制交接笔记",#selector(copyNote))
@@ -116,11 +180,11 @@ final class Helper:NSObject, NSApplicationDelegate, NSMenuDelegate {
         box.informativeText = message
         box.addButton(withTitle:proceed ?? "知道了")
         if proceed != nil {box.addButton(withTitle:"取消")}
-        NSApp.activate()
+        activateCompanion()
         return box.runModal() == .alertFirstButtonReturn
     }
     @objc func help(){
-        alert("使用说明","添加账号后点击对应行的切换账号，首次登录在官方窗口完成。切换前保存工作、停止所有任务，退出使用同一历史库的 CLI 或插件。\n\n可将空环境加入主历史库。加入后共享所有本地会话、索引与部分状态，不共享登录文件。归档、编辑、删除会影响所有共享账号。仅用于本人同一信任范围的账号。每次切换时补齐本地项目、排序和对话归属，不传播删除。新账号登录并初始化后，下次切入时同步。侧栏可能按账号过滤，可在历史与续聊中打开原对话。\n\n双窗口快切（实验）在账号菜单中启用，使用单独的登录和历史目录。首次需登录，发送前核对账号。退出快切窗口后可恢复普通切换。\n\n额度由本机官方 CLI 按需查询，时间为本地时间。移除仅隐藏，不注销。备份不含登录文件和项目源码。")
+        alert("使用说明","点击「保存并登录」后，助手会用独立环境打开官方客户端，请在官方窗口登录。默认切换会保留原窗口。菜单栏「仅切换，不同步」可直接返回。只有选择「退出并重启切换」时才请求原窗口退出，重启前请保存并结束任务。\n\n切换成功后，助手在后台同步。可在副账号菜单中启用与主账号同步，仅限同一信任范围。底栏「同步」可手动重试。不同账号独立保存会话，冲突保留两份。官方侧栏可能按账号过滤。\n\n双窗口快切（实验）在账号菜单中启用，使用单独的登录和历史目录。首次需登录，发送前核对账号。退出快切窗口后可恢复普通切换。\n\n额度由本机官方 CLI 按需查询，时间为本地时间。移除仅隐藏，不注销。备份不含登录文件和项目源码。")
     }
     func stop(_ reason:String) {
         busy = false
@@ -131,27 +195,24 @@ final class Helper:NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !busy else {return}
         guard let profile=Profile.visible.first(where:{$0.id==label}) else{return}
         let before = clients
-        if let keep=instance(label){
-            if let fast=fastProfile,FastWindow.hasTask(root.appendingPathComponent("Home-Fast-"+fast.id)){
-                stop("快切窗口仍有任务或暂时无法核实，请稍后再试。");return
-            }
-            keep.activate(options:[]);return
+        if instance(label) != nil {
+            switchWindow(label,fast:false)
+            return
         }
-        guard before.count<=1, fastProfile == nil else {stop("普通切换前请先保存并退出快切窗口。");return}
-        guard Bundle(url:client)?.bundleIdentifier == bundle else {alert("未找到客户端","请将官方 Codex 或 ChatGPT 桌面客户端安装到应用程序目录。");return}
-        shareRequested=false
-        if label != "A" && !profile.shared {
-            guard !fm.fileExists(atPath:profile.home.appendingPathComponent(".companion-shared").path) else {stop("共享链接不完整，请检查备份。");return}
-            let box=NSAlert()
-            box.messageText="为「"+profile.displayName+"」选择历史库"
-            box.informativeText="共享会把主环境全部本地对话、项目索引和部分状态提供给此环境。后续修改与删除互相可见。只对自己的可信账号启用。首次连接前会备份，已有独立对话时停止。请先关闭其他 Codex 工具。"
-            box.addButton(withTitle:"共享历史和项目")
-            box.addButton(withTitle:"保持独立")
-            box.addButton(withTitle:"取消")
-            NSApp.activate()
-            let result=box.runModal()
-            if result == .alertThirdButtonReturn {return}
-            shareRequested=result == .alertFirstButtonReturn
+        if before.count>1 && fastInstance(label) != nil {fastSwitch(label);return}
+        guard before.count<=1 else {stop("普通切换前请保存并退出多余窗口。");return}
+        guard Bundle(url:client)?.bundleIdentifier == bundle else {alert("未找到客户端","请将官方客户端安装到应用程序目录。");return}
+        if profile.hasLegacyLinks {
+            do {try Library.validate(profile.home)}
+            catch {
+                if alert("旧共享库暂时不可用",error.localizedDescription+" 可保留原目录，使用独立快切窗口登录。","打开独立窗口"){fastSwitch(label)}
+                return
+            }
+        }
+        let departing=current?.home ?? fastProfile?.fastHome
+        if !before.isEmpty && departing==nil {
+            recoverWindows()
+            guard alert("尚未确认当前窗口的目录","请先核对当前窗口，确认任务已完成。客户端可取消退出。","继续切换") else{return}
         }
         let config = NSWorkspace.OpenConfiguration()
         config.createsNewApplicationInstance = false
@@ -161,44 +222,25 @@ final class Helper:NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let profile = config.environment["CODEX_ELECTRON_USER_DATA_PATH"] else {return}
             config.arguments = ["--user-data-dir=" + profile]
         }
-        if before.isEmpty {prepare(profile,config);return}
+        if before.isEmpty {start(label,config);return}
         guard let old=before.first,old.bundleURL?.path==client.path else {stop("无法确认客户端路径。");return}
-        if let source=current, FastWindow.hasTask(source.home) {stop("检测到运行中的任务或无法核实任务状态。请稍后再切换。");return}
+        if let departing, FastWindow.hasTask(departing) {stop("检测到运行中的任务或无法核实任务状态。请稍后再切换。");return}
         guard alert("重启并切换到「"+profile.displayName+"」？","请先保存工作，等待任务完成并退出相关 CLI。助手会请求客户端正常退出，不会强制结束进程。","确认切换") else{return}
         guard Set(before.map(identity)) == Set(clients.map(identity)) else {stop("窗口发生变化，请重新选择。");return}
-        if let source=current, FastWindow.hasTask(source.home) {stop("任务状态已变化，请稍后再试。");return}
+        if let departing, FastWindow.hasTask(departing) {stop("任务状态已变化，请稍后再试。");return}
         busy = true
+        syncToken=UUID();syncSummary=nil;syncDetail=nil;syncWarning=false
         progress = "正在等待客户端正常退出…"
         update()
         afterExit(old){ok in
             guard ok else {self.stop("客户端未退出或已取消退出。没有启动其他环境。");return}
-            self.prepare(profile,config)
-        }
-    }
-    func prepare(_ p:Profile,_ config:NSWorkspace.OpenConfiguration){
-        guard clients.isEmpty else {stop("仍有客户端在运行。");return}
-        if !shareRequested && !p.shared {start(p.id,config);return}
-        busy=true;progress="正在校验历史库并同步项目…";update()
-        DispatchQueue.global(qos:.userInitiated).async {
-            let idle={NSRunningApplication.runningApplications(withBundleIdentifier:bundle).allSatisfy{$0.isTerminated}}
-            do {
-                if p.id != "A" {try Library.connect(p.home,allowed:idle)}
-            } catch {
-                DispatchQueue.main.async {self.stop(error.localizedDescription)}
-                return
-            }
-            let result=Result {try ProjectSync.merge(ProjectSync.sources(for:p),into:p.home,showLocal:p.id=="B",allowed:idle)}
-            DispatchQueue.main.async {
-                if case .failure(let e)=result {
-                    guard self.alert("项目同步未完成",e.localizedDescription+" 可以保留现有设置并继续启动。","继续启动") else {self.busy=false;self.update();return}
-                }
-                self.start(p.id,config)
-            }
+            self.start(label,config)
         }
     }
     func start(_ label:String,_ config:NSWorkspace.OpenConfiguration) {
         guard clients.isEmpty else {stop("检测到其他客户端仍在运行。");return}
         busy = true
+        syncToken=UUID();syncSummary=nil;syncDetail=nil;syncWarning=false
         progress = "正在启动客户端…"
         update()
         NSWorkspace.shared.openApplication(at:client,configuration:config){ p,error in
@@ -219,9 +261,12 @@ final class Helper:NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if seconds >= 4 && (label == "A" || populated(env)) {
             guard clients.count == 1 else {stop("客户端数量发生变化，请核对后重新选择。");return}
+            guard p.bundleURL?.path==client.path,clients.first?.processIdentifier==p.processIdentifier else {stop("目标窗口已变化，请核对账号。");return}
             prefs.set(identity(p),forKey:label)
+            prefs.set(false,forKey:"preferFast."+label)
             busy = false
             update()
+            if let profile=Profile.visible.first(where:{$0.id==label}) {syncAfterLaunch(profile,p)}
             return
         }
         if seconds >= 25 {
@@ -256,7 +301,7 @@ final class Helper:NSObject, NSApplicationDelegate, NSMenuDelegate {
         box.addButton(withTitle:"保存")
         box.addButton(withTitle:"取消")
         box.window.initialFirstResponder = t
-        NSApp.activate()
+        activateCompanion()
         if box.runModal() == .alertFirstButtonReturn {
             do {
                 try fm.createDirectory(at:root,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
@@ -295,6 +340,9 @@ if CommandLine.arguments.contains("--sync-inactive-projects") {
         print("Synced projects",counts.0,"thread assignments",counts.1);exit(0)
     }catch{print(error);exit(1)}
 }
+if CommandLine.arguments.count==3 && CommandLine.arguments[1]=="--independent-fixture" {
+    do {try independentFixture(URL(fileURLWithPath:CommandLine.arguments[2]));exit(0)} catch {print(error);exit(1)}
+}
 if CommandLine.arguments.count==3 && CommandLine.arguments[1]=="--fixture" {
     do {try fixture(URL(fileURLWithPath:CommandLine.arguments[2]));exit(0)} catch {print(error);exit(1)}
 }
@@ -302,6 +350,7 @@ if CommandLine.arguments.contains("--test") {
     let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer {try? fm.removeItem(at:temp)}
     let env = try environment(temp)
+    try testHistoryCheck(temp)
     precondition(!populated(env) && Set(env.values).count == 2)
     for path in env.values {try Data().write(to:URL(fileURLWithPath:path).appendingPathComponent("probe"))}
     precondition(populated(env))

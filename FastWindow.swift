@@ -49,110 +49,92 @@ enum FastWindow {
         }
         return env
     }
-    static func owns(_ pid:pid_t,_ desktop:String,_ home:URL)->Bool {
-        let p=Process(),out=Pipe()
-        p.executableURL=URL(fileURLWithPath:"/usr/sbin/lsof")
-        p.arguments=["-nP","-a","-p",String(pid),"-Fn","-d","0-4096"]
-        p.standardOutput=out;p.standardError=FileHandle.nullDevice
-        do {try p.run()}catch{return false}
-        let data=out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        let paths=String(decoding:data,as:UTF8.self).split(separator:"\n")
-        return p.terminationStatus==0 && [desktop,home.path].allSatisfy { path in
-            guard let canonical=realpath(path,nil) else{return false}
-            defer{free(canonical)}
-            let prefix="n"+String(cString:canonical)+"/"
-            return paths.contains{$0.hasPrefix(prefix)}
-        }
-    }
+
 }
 extension Helper {
     func fastInstance(_ id:String)->NSRunningApplication? {
         clients.first{identity($0)==prefs.string(forKey:"fast."+id)}
     }
     var fastProfile:Profile? {Profile.visible.first{fastInstance($0.id) != nil}}
-    func fastSwitch(_ id:String){
-        guard !busy,let target=Profile.visible.first(where:{$0.id==id}) else{return}
-        let warm=fastInstance(id)
-        let source=current
-        guard clients.count==(source==nil ? 0:1)+(warm==nil ? 0:1),
-              source != nil || warm != nil,source?.id != id,
-              clients.allSatisfy({$0.bundleURL?.path==client.path}) else {
-            alert("暂时无法快切","请保留一个由助手启动的主窗口，并退出其他快切窗口。可使用普通切换。");return
+    func fastSwitch(_ id:String,sync:Bool=true) {
+        guard let profile=Profile.visible.first(where:{$0.id==id}) else{return}
+        if fastInstance(id)==nil && !fm.fileExists(atPath:profile.fastHome.appendingPathComponent("auth.json").path) {
+            guard alert("打开独立快切窗口？","保留当前客户端。首次请在新窗口登录目标账号，发送前请核对身份。","打开") else{return}
         }
-        if warm==nil && !alert("为「"+target.displayName+"」打开独立快切窗口？","保留主窗口，首次请在新窗口登录目标账号。快切窗口单独保存对话和项目，不自动复制登录信息。请勿在两个窗口同时编辑同一文件。","打开快切窗口"){return}
+        switchWindow(id,fast:true,sync:sync)
+    }
+
+    // Never shut down a working client to bring up another independent home.
+    func switchWindow(_ id:String,fast requested:Bool?=nil,sync:Bool=true) {
+        guard let profile=Profile.visible.first(where:{$0.id==id}) else{return}
+        let regular=instance(id),warm=fastInstance(id)
+        let preferred=prefs.bool(forKey:"preferFast."+id)
+        let fast=requested ?? (regular==nil ? warm != nil || preferred : warm != nil && preferred)
+        let key=fast ? "fast."+id:id
+        if opening[key] != nil && (fast ? warm:regular)==nil {
+            syncSummary="窗口正在启动，原窗口仍可使用";update();return
+        }
+        let ticket=UUID()
+        focusTicket=ticket
+        syncToken=UUID()
+        syncSummary=nil;syncDetail=nil;syncWarning=false
+        if let app=fast ? warm:regular {
+            focus(profile,app,fast:fast,sync:sync,ticket:ticket)
+            return
+        }
+        let url=client
+        guard Bundle(url:url)?.bundleIdentifier==bundle else {
+            alert("找不到官方客户端","已保留当前窗口。请检查应用程序目录。");return
+        }
+        if !fast && (profile.hasLegacyLinks || (id=="A" && Profile.all.contains(where:{$0.hasLegacyLinks && instance($0.id) != nil}))) {
+            if alert("旧环境使用共享库","并行打开同一历史库可能损坏数据。可以保留当前窗口，在独立快切目录登录。","打开独立窗口"){fastSwitch(id,sync:sync)}
+            return
+        }
         let env:[String:String]
-        do {env=try FastWindow.directories(target)}catch{stop(error.localizedDescription);return}
-        let home=URL(fileURLWithPath:env["CODEX_HOME"]!)
-        let desktop=env["CODEX_ELECTRON_USER_DATA_PATH"]!
-        guard warm != nil || (clients.count==1 && current?.id==source?.id) else{stop("主窗口发生变化。");return}
-        let snapshot=Set(clients.map(identity))
-        busy=true;progress="正在核对任务、账号和工作区…";update()
-        DispatchQueue.global(qos:.userInitiated).async {
-            var checked:FastWindow.Login?
-            let problem:String? = {
-                if let source,FastWindow.hasTask(source.home) {return "主窗口可能仍有任务，请等待任务完成。"}
-                guard let expected=FastWindow.login(target.home) else{return "无法读取目标账号，请在普通环境登录后重试。"}
-                checked=expected
-                if warm==nil, fm.fileExists(atPath:home.appendingPathComponent("auth.json").path),
-                   let saved=FastWindow.login(home),saved != expected {
-                    return "快切目录保存了另一账号或工作区。请使用普通切换。"
-                }
-                if let warm {
-                    guard FastWindow.owns(warm.processIdentifier,desktop,home) else{return "无法确认快切窗口的独立目录。"}
-                    guard let actual=FastWindow.login(home),actual==expected else{return "快切目录的账号或工作区不匹配。请在独立窗口完成正确登录后重试。"}
-                }
-                return nil
-            }()
-            let expected=checked
+        do {env = fast ? try FastWindow.directories(profile) : (id=="A" ? [:]:try environment(root,id))}
+        catch {alert("无法准备目标目录",error.localizedDescription+" 当前窗口已保留。");return}
+        let before=Set(clients.map(identity))
+        opening[key]=ticket
+        syncSummary="正在打开目标窗口，原窗口已保留";update()
+        NSWorkspace.shared.openApplication(at:url,configuration:WindowFocus.configuration(env)){ app,error in
             DispatchQueue.main.async {
-                guard snapshot==Set(self.clients.map(identity)),warm != nil || self.current?.id==source?.id else{self.stop("窗口状态变化，请重试。");return}
-                if let problem {self.stop(problem);return}
-                if let warm {
-                    guard warm.activate(options:[]) else{self.stop("无法激活快切窗口。");return}
-                    self.busy=false;self.lastRefresh="快切目录账号和工作区已核对";self.summary="发送前请核对窗口内登录账号，额度请点刷新全部额度。";self.update()
-                    return
+                guard self.opening[key]==ticket else{self.recoverWindows();return}
+                self.opening[key]=nil
+                guard let app,app.bundleIdentifier==bundle,app.bundleURL?.path==url.path,
+                      !before.contains(identity(app)),!app.isTerminated else {
+                    self.recoverWindows()
+                    guard self.focusTicket==ticket else{return}
+                    self.syncSummary="未打开新窗口 · 原窗口已保留"
+                    self.syncDetail=error?.localizedDescription ?? "请重试，或从 Dock 选择已有窗口。"
+                    self.syncWarning=true;self.update();return
                 }
-                if let source,FastWindow.hasTask(source.home){self.stop("主窗口有新任务，请稍后再试。");return}
-                if let expected {self.openFast(target,env,snapshot,expected)}else{self.stop("账号未确认。")}
+                prefs.set(identity(app),forKey:key)
+                if self.focusTicket==ticket {
+                    self.focus(profile,app,fast:fast,sync:sync,ticket:ticket)
+                } else {self.update()}
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+20) {
+            guard self.opening[key]==ticket else{return}
+            self.opening[key]=nil
+            self.recoverWindows()
+            if self.focusTicket==ticket {
+                self.focusTicket=UUID()
+                self.syncSummary="启动超时 · 原窗口已保留，可重试";self.syncWarning=true;self.update()
             }
         }
     }
-    private func openFast(_ target:Profile,_ env:[String:String],_ before:Set<String>,_ expected:FastWindow.Login){
-        let config=NSWorkspace.OpenConfiguration()
-        config.createsNewApplicationInstance=true
-        config.activates=false
-        config.environment=env
-        let desktop=env["CODEX_ELECTRON_USER_DATA_PATH"]!
-        config.arguments=["--user-data-dir="+desktop]
-        progress="正在启动独立窗口…";update()
-        NSWorkspace.shared.openApplication(at:client,configuration:config){app,_ in
-            guard let app,app.bundleIdentifier==bundle,app.bundleURL?.path==client.path,!before.contains(identity(app)) else {
-                self.stop("客户端未创建独立进程。主窗口已保留，可使用普通切换。");return
+    private func focus(_ profile:Profile,_ app:NSRunningApplication,fast:Bool,sync:Bool,ticket:UUID) {
+        WindowFocus.bringForward(app,valid:{self.focusTicket==ticket}) {ok in
+            guard ok else {
+                self.syncSummary="未确认目标在前台 · 原窗口已保留"
+                self.syncWarning=true;self.update();return
             }
-            let pid=app.processIdentifier
-            DispatchQueue.global(qos:.userInitiated).async {
-                var found=false
-                for _ in 0..<50 {
-                    Thread.sleep(forTimeInterval:0.5)
-                    if FastWindow.owns(pid,desktop,URL(fileURLWithPath:env["CODEX_HOME"]!)){found=true;break}
-                }
-                let verified=found
-                let home=URL(fileURLWithPath:env["CODEX_HOME"]!)
-                let actual=found && fm.fileExists(atPath:home.appendingPathComponent("auth.json").path) ? FastWindow.login(home):nil
-                DispatchQueue.main.async {
-                    guard verified,!app.isTerminated,Set(self.clients.map(identity))==before.union([identity(app)]) else{
-                        self.stop("无法确认独立窗口，未标记为快切成功。请核对窗口后再试。");return
-                    }
-                    prefs.set(identity(app),forKey:"fast."+target.id)
-                    self.busy=false
-                    self.lastRefresh=actual==expected ? "快切目录账号和工作区已核对":"独立窗口已打开 · 请核对登录"
-                    self.summary="首次请登录目标账号，随后点击快切到窗口核验。"
-                    self.update()
-                    guard actual==nil || actual==expected else{self.stop("独立窗口登录了其他账号，请先核对身份。");return}
-                    if !app.activate(options:[]){self.stop("窗口已启动，请手动选择快切窗口。")}
-                }
-            }
+            prefs.set(fast,forKey:"preferFast."+profile.id)
+            if !fast {prefs.set(profile.id,forKey:"lastWindow")}
+            self.syncSummary="已切到目标窗口 · 请核对账号"
+            self.update()
+            if sync {self.syncAfterLaunch(profile,app,fast:fast)}
         }
     }
 }
@@ -161,7 +143,7 @@ extension FastWindow {
     static func test()throws {
         if CommandLine.arguments.count==5,CommandLine.arguments[2]=="--check-window",let pid=Int32(CommandLine.arguments[3]){
             let dir=URL(fileURLWithPath:CommandLine.arguments[4])
-            guard owns(pid,dir.appendingPathComponent("Desktop").path,dir.appendingPathComponent("Home")) else{throw Notice("unverified")}
+            guard WindowFocus.owns(pid,dir.appendingPathComponent("Desktop").path,dir.appendingPathComponent("Home")) else{throw Notice("unverified")}
             print("independent desktop and home verified")
         }
         func response(_ workspace:String)->[String:Any] {

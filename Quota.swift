@@ -16,8 +16,24 @@ enum Quota {
         guard let limits=request(home,method:"account/rateLimits/read")?["rateLimits"] as? [String:Any] else{return nil}
         return Reading(limits)
     }
-    static func request(_ home:URL,method:String)->[String:Any]? {
-        guard ["account/rateLimits/read","accountSession/list"].contains(method) else{return nil}
+    static func indexThread(_ home:URL,id:String)->Bool {
+        guard UUID(uuidString:id) != nil,
+              let data=request(home,method:"thread/read",thread:id)?["thread"] as? [String:Any] else{return false}
+        return data["id"] as? String==id
+    }
+    static func reindex(_ home:URL,allowed:()->Bool)->Bool {
+        var cursor:String?
+        var seen=Set<String>()
+        repeat {
+            guard allowed(),let result=request(home,method:"thread/list",cursor:cursor),result["data"] is [Any] else{return false}
+            cursor=result["nextCursor"] as? String
+            if let cursor,!seen.insert(cursor).inserted {return false}
+        } while cursor != nil
+        return true
+    }
+    static func request(_ home:URL,method:String,cursor:String?=nil,thread:String?=nil,project:[String:Any]?=nil)->[String:Any]? {
+        guard ["account/rateLimits/read","accountSession/list","thread/list","thread/read","project/list","project/import"].contains(method) else{return nil}
+        if method=="project/import" && project==nil {return nil}
         let p=Process(),input=Pipe(),output=Pipe()
         let app=client
         guard Bundle(url:app)?.bundleIdentifier==bundle,
@@ -31,7 +47,18 @@ enum Quota {
         p.arguments=["app-server","--listen","stdio://"]
         p.standardInput=input;p.standardOutput=output;p.standardError=FileHandle.nullDevice
         do {try p.run()} catch {return nil}
-        let deadline=ProcessInfo.processInfo.systemUptime+18
+        var params=[String:Any]()
+        if method=="project/list" {
+            params=["limit":100];params["cursor"]=cursor
+        }
+        if method=="project/import",let project {params=project}
+        if method=="thread/list" {
+            params=["limit":100,"useStateDbOnly":false]
+            params["cursor"]=cursor
+        }
+        if method=="thread/read",let thread {params=["threadId":thread,"includeTurns":false]}
+        let args=String(decoding:(try? JSONSerialization.data(withJSONObject:params)) ?? Data(),as:UTF8.self)
+        let deadline=ProcessInfo.processInfo.systemUptime+(method=="thread/list" ? 60:18)
         let reader=output.fileHandleForReading
         defer {
             try? input.fileHandleForWriting.close()
@@ -39,11 +66,11 @@ enum Quota {
         }
         var data=Data()
         for (id,line) in [
-            #"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"local_companion","version":"2.4.0"},"capabilities":{"experimentalApi":true}}}"#,
-            #"{"method":"initialized","params":{}}"#+"\n"+#"{"id":2,"method":"\#(method)","params":{}}"#
+            #"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"local_companion","version":"2.5.3"},"capabilities":{"experimentalApi":true}}}"#,
+            #"{"method":"initialized","params":{}}"#+"\n"+#"{"id":2,"method":"\#(method)","params":\#(args)}"#
         ].enumerated(){
             do {try input.fileHandleForWriting.write(contentsOf:Data((line+"\n").utf8))}catch{return nil}
-            while data.count < 2000000 {
+            while data.count < (method=="thread/list" ? 16000000:2000000) {
                 if let end=data.firstIndex(of:10) {
                     let part=Data(data[..<end]);data.removeSubrange(...end)
                     guard let r=try? JSONSerialization.jsonObject(with:part) as? [String:Any],r["id"] as? Int==id+1 else {continue}

@@ -35,7 +35,21 @@ enum Library {
         paths.allSatisfy{ (try? fm.destinationOfSymbolicLink(atPath:home.appendingPathComponent($0).path))==source.appendingPathComponent($0).path }
     }
     static func check(_ db:URL,_ sql:String)throws {
-        guard try LocalThread.query(db,sql)==[["0"]] else {throw Notice("环境已有独立数据或远程控制登记，不能直接合并。原数据保留。")}
+        // A departing client may remove WAL sidecars between open and prepare.
+        // Reopen only the read-only check, never repeat backup or link changes.
+        var recover=false
+        var delay=0.1
+        while true {
+            do {
+                guard try LocalThread.query(db,sql,allowWALRecovery:recover)==[["0"]] else {throw Notice("环境已有独立数据或远程控制登记，不能直接合并。原数据保留。")}
+                return
+            } catch let error as HistoryReadError where error.retryable && delay <= 0.8 {
+                // SQLite may need to recreate -wal/-shm. Never create a missing database.
+                if error.code & 0xff == SQLITE_CANTOPEN {recover=true}
+                Thread.sleep(forTimeInterval:delay)
+                delay *= 2
+            }
+        }
     }
     static func snapshot(_ src:URL,_ dst:URL)throws {
         var input:OpaquePointer?,output:OpaquePointer?
@@ -101,16 +115,28 @@ enum Library {
     }
 }
 extension Library {
+    // A client can replace the index symlink during an atomic rewrite.
+    // Permit detaching only. Never treat this as a healthy shared library.
+    static func hasLocalIndex(_ home:URL,source:URL=primary)->Bool {
+        let index="session_index.jsonl"
+        guard (try? fm.attributesOfItem(atPath:home.appendingPathComponent(index).path)[.type]) as? FileAttributeType == .typeRegular,
+              fm.fileExists(atPath:home.appendingPathComponent(".companion-shared").path) else {return false}
+        return paths.filter{$0 != index}.allSatisfy {
+            (try? fm.destinationOfSymbolicLink(atPath:home.appendingPathComponent($0).path))==source.appendingPathComponent($0).path
+        }
+    }
     static func disconnect(_ home:URL,source:URL=primary,folder:URL=backups)throws {
         let marker=home.appendingPathComponent(".companion-shared")
         let original=URL(fileURLWithPath:try String(contentsOf:marker,encoding:.utf8))
-        guard linked(home,source:source),original.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent().path==folder.path,
+        let preserveIndex=hasLocalIndex(home,source:source)
+        guard linked(home,source:source) || preserveIndex,original.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent().path==folder.path,
               original.lastPathComponent==home.lastPathComponent else {throw Notice("无法验证原始备份，保留现状。")}
         let restore=try fm.contentsOfDirectory(atPath:original.path)
         guard restore.allSatisfy({["state_5.sqlite","state_5.sqlite-wal","state_5.sqlite-shm"].contains($0)}),
               !databases.contains(where:{n in ["-wal","-shm"].contains(where:{fm.fileExists(atPath:home.appendingPathComponent(n+$0).path)})})
         else {throw Notice("检测到未合并的数据库文件，请先检查历史目录。")}
-        let stage=home.appendingPathComponent(".detach-"+UUID().uuidString)
+        let stage=preserveIndex ? folder.appendingPathComponent("Index-"+home.lastPathComponent+"-"+UUID().uuidString)
+                                : home.appendingPathComponent(".detach-"+UUID().uuidString)
         try mkdir(stage)
         var removed=[String](),copied=[String]()
         do {
@@ -126,7 +152,7 @@ extension Library {
             for file in removed {try? fm.moveItem(at:stage.appendingPathComponent(file),to:home.appendingPathComponent(file))}
             throw error
         }
-        for file in removed {try? fm.removeItem(at:stage.appendingPathComponent(file))}
-        try? fm.removeItem(at:stage)
+        for file in removed where !(preserveIndex && file=="session_index.jsonl") {try? fm.removeItem(at:stage.appendingPathComponent(file))}
+        if !preserveIndex {try? fm.removeItem(at:stage)}
     }
 }

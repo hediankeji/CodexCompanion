@@ -63,7 +63,7 @@ struct Dashboard:View {
     private var title:some View {
         HStack(spacing:9){
             Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:31,height:31)
-            Text("Codex 多账号助手  2.4.0").font(.system(size:16,weight:.semibold))
+            Text("Codex 多账号助手  "+(Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "")).font(.system(size:16,weight:.semibold))
         }.frame(maxWidth:.infinity).frame(height:54).background(Color(0xFDFDFF))
             .overlay(alignment:.bottom){Color.edge.frame(height:1)}
     }
@@ -92,7 +92,7 @@ struct Dashboard:View {
                         if r.active {
                             HStack(spacing:5){
                                 Circle().fill(Color.indigoInk).frame(width:6,height:6)
-                                Text("主窗口")
+                                Text("已打开")
                             }.font(.system(size:12,weight:.semibold)).foregroundStyle(Color.indigoInk).padding(.horizontal,8).frame(height:23).background(Color(0xDDE4FF),in:RoundedRectangle(cornerRadius:7))
                         }
                         if let note=r.note {
@@ -100,7 +100,7 @@ struct Dashboard:View {
                         }
                         else {HStack(spacing:4){
                             Image(systemName:r.shared ? "link":"lock")
-                            Text(r.fast ? "快切窗口 · 独立历史":r.shared ? "共享历史和项目":"独立环境")
+                            Text(r.fast ? "快切窗口 · 独立历史":r.shared ? "共享历史和项目":prefs.bool(forKey:"sync."+r.id) ? "独立环境 · 自动同步":"独立环境")
                         }.foregroundStyle(Color.muted)}
                     }.font(.system(size:12.5)).lineLimit(1).minimumScaleFactor(0.8)
                 }
@@ -109,29 +109,39 @@ struct Dashboard:View {
             Spacer().frame(width:45)
             Usage(meter:r.reading?.week,missing:hint).frame(width:bar).help(r.reading?.raw ?? hint)
             Spacer().frame(width:33)
-            Button {if r.fast {helper.fastSwitch(r.id)} else {helper.launch(r.id)}} label:{Text(r.active ? "返回主窗口":r.fast ? "快切到窗口":"切换账号").font(.system(size:14,weight:.medium)).frame(width:91,height:37)}
+            Button {helper.switchWindow(r.id)} label:{Text(r.fast ? "快切到窗口":r.active ? "返回窗口":"切换账号").font(.system(size:14,weight:.medium)).frame(width:91,height:37)}
                 .buttonStyle(ActionStyle(fill:r.active ? Color(0xDEE5FF):.white,border:r.active ? .clear:Color.edge,tint:r.active ? Color(0x3F50CA):Color(0x34405D)))
             Menu {
-                if !r.active {
-                    Button(r.fast ? "核验并切到快切窗口":"双窗口快切（实验）…"){helper.fastSwitch(r.id)}
-                    Button("普通切换…"){helper.launch(r.id)}
+                Button("仅切换，不同步"){helper.switchWindow(r.id,sync:false)}
+                if r.active && r.fast {
+                    Button("切到普通窗口"){helper.switchWindow(r.id,fast:false)}
+                    Button("切到快切窗口"){helper.switchWindow(r.id,fast:true)}
+                } else if !r.active {
+                    Button(r.fast ? "切到快切窗口":"双窗口快切（实验）…"){helper.fastSwitch(r.id)}
+                    Button("打开普通窗口"){helper.switchWindow(r.id,fast:false)}
+                    Button("退出并重启切换…"){helper.launch(r.id)}.disabled(state.busy)
                     Divider()
                 }
-                Button("修改昵称…"){helper.selectedID=r.id;helper.rename()}
-                Button("上移"){helper.selectedID=r.id;helper.up()}.disabled(r.id==state.rows.first?.id)
-                Button("下移"){helper.selectedID=r.id;helper.down()}.disabled(r.id==state.rows.last?.id)
-                Divider()
-                if r.shared && r.id != "A" {Button("断开共享…"){helper.selectedID=r.id;helper.detach()}.disabled(r.active)}
-                Button("移除账号…"){helper.selectedID=r.id;helper.remove()}.disabled(r.active || r.id=="A")
+                Group {
+                    Button("修改昵称…"){helper.selectedID=r.id;helper.rename()}
+                    Button("上移"){helper.selectedID=r.id;helper.up()}.disabled(r.id==state.rows.first?.id)
+                    Button("下移"){helper.selectedID=r.id;helper.down()}.disabled(r.id==state.rows.last?.id)
+                    Divider()
+                    if (r.shared || Profile.visible.first(where:{$0.id==r.id})?.hasLegacyLinks==true) && r.id != "A" {Button("断开共享…"){helper.selectedID=r.id;helper.detach()}.disabled(r.active)}
+                    if !r.shared && r.id != "A" {
+                        Button(prefs.bool(forKey:"sync."+r.id) ? "关闭与主账号同步":"启用与主账号同步…"){helper.configureSync(r.id)}
+                    }
+                    Button("移除账号…"){helper.selectedID=r.id;helper.remove()}.disabled(r.active || r.id=="A")
+                }.disabled(state.busy)
             } label:{Image(systemName:"ellipsis").font(.system(size:16,weight:.semibold)).frame(width:38,height:34).contentShape(Rectangle())}
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().foregroundStyle(Color.muted).padding(.leading,5).help("账号操作")
             Spacer(minLength:0)
         }.frame(width:w,height:103).background(r.active ? Color(0xEFF2FF):.white,in:RoundedRectangle(cornerRadius:16))
             .overlay(RoundedRectangle(cornerRadius:16).strokeBorder(r.active ? Color(0xA6B2FB):Color.edge))
-            .disabled(state.busy)
     }
     private var footer:some View {
-        HStack(spacing:26){
+        HStack(spacing:18){
+            Button {helper.manualSync()} label:{Label("同步",systemImage:"arrow.triangle.2.circlepath")}.buttonStyle(.plain).help("手动同步项目和会话")
             Button {helper.history()} label:{Label("历史与续聊",systemImage:"clock.arrow.circlepath")}.buttonStyle(.plain)
             Menu {
                 Button("立即备份…"){helper.backup()}
@@ -174,7 +184,7 @@ struct Dashboard:View {
                         LazyVStack(spacing:11){
                             ForEach(state.rows){r in card(r,w,bar).id(r.id)}
                         }.padding(.bottom,14).frame(maxWidth:.infinity)
-                    }.onChange(of:state.scrollID){_,id in if let id {proxy.scrollTo(id);state.scrollID=nil}}
+                    }.onChange(of:state.scrollID){id in if let id {proxy.scrollTo(id);state.scrollID=nil}}
                 }
                 footer
             }.frame(width:geo.size.width,height:geo.size.height).foregroundStyle(Color.ink).background(Color(0xF7F8FC))

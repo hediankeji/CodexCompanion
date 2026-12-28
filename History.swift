@@ -1,21 +1,40 @@
 import AppKit
 import SQLite3
 
+struct HistoryReadError: LocalizedError {
+    let file:URL
+    let code:Int32
+    let detail:String
+    init(_ file:URL,_ db:OpaquePointer?) {
+        self.file=file
+        code=sqlite3_extended_errcode(db)
+        detail=String(cString:sqlite3_errmsg(db))
+    }
+    var retryable:Bool {[SQLITE_CANTOPEN,SQLITE_BUSY,SQLITE_LOCKED].contains(code & 0xff)}
+    var errorDescription:String? {
+        "无法读取 "+file.path+"（SQLite "+String(code)+"，"+detail+"）。请检查文件和所在目录的权限，并确认其他客户端已退出。"
+    }
+}
+
 struct LocalThread {
     let label:String, home:URL, id:String, title:String, cwd:String, time:String
     var project:String {URL(fileURLWithPath:cwd).lastPathComponent}
-    static func query(_ file:URL,_ sql:String,_ id:String? = nil) throws -> [[String]] {
+    static func query(_ file:URL,_ sql:String,_ id:String? = nil, allowWALRecovery:Bool = false) throws -> [[String]] {
         var db:OpaquePointer?, stmt:OpaquePointer?
         defer {sqlite3_finalize(stmt); sqlite3_close(db)}
-        guard sqlite3_open_v2(file.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else {throw CocoaError(.fileReadUnknown)}
+        let mode = allowWALRecovery ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY
+        guard sqlite3_open_v2(file.path,&db,mode,nil) == SQLITE_OK else {throw HistoryReadError(file,db)}
+        if allowWALRecovery && sqlite3_exec(db,"PRAGMA query_only=ON",nil,nil,nil) != SQLITE_OK {
+            throw HistoryReadError(file,db)
+        }
         sqlite3_busy_timeout(db,500)
-        guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil) == SQLITE_OK else {throw Notice(file.path+" "+String(cString:sqlite3_errmsg(db)))}
+        guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil) == SQLITE_OK else {throw HistoryReadError(file,db)}
         if let id {sqlite3_bind_text(stmt,1,id,-1,unsafeBitCast(-1,to:sqlite3_destructor_type.self))}
         var out = [[String]]()
         while true {
             let result = sqlite3_step(stmt)
             if result == SQLITE_DONE {return out}
-            guard result == SQLITE_ROW else {throw CocoaError(.fileReadUnknown)}
+            guard result == SQLITE_ROW else {throw HistoryReadError(file,db)}
             out.append((0..<sqlite3_column_count(stmt)).map{ i in
                 sqlite3_column_text(stmt,i).map{String(cString:$0)} ?? ""
             })
@@ -113,7 +132,7 @@ final class History:NSObject,NSTableViewDataSource,NSTableViewDelegate,NSSearchF
         all.sort{$0.time > $1.time}
         filter()
         w.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        activateCompanion()
     }
     func controlTextDidChange(_ obj:Notification){filter()}
     func filter(){
@@ -158,7 +177,10 @@ final class History:NSObject,NSTableViewDataSource,NSTableViewDelegate,NSSearchF
         guard rows.indices.contains(table.selectedRow) else{return}
         let t=rows[table.selectedRow]
         guard !helper.busy,helper.clients.count==1,let p=helper.current else {status.stringValue="请先从助手启动所需账号。";return}
-        guard (p.shared ? primary : p.home)==t.home else {status.stringValue="此账号未连接该历史库。请切换到同一历史库再打开。";return}
+        let activeHome=p.shared ? primary:p.home
+        guard activeHome==t.home || (try? LocalThread.query(activeHome.appendingPathComponent("state_5.sqlite"),"SELECT id FROM threads WHERE id=? AND archived=0",t.id))==[[t.id]] else {
+            status.stringValue="当前账号尚未索引这条对话。请先点同步，或切回原账号。";return
+        }
         guard UUID(uuidString:t.id) != nil,let link=URL(string:"codex://threads/"+t.id),
               NSWorkspace.shared.urlForApplication(toOpen:link)?.standardizedFileURL.path == client.standardizedFileURL.path else {status.stringValue="未确认官方客户端链接，请用复制接续内容。";return}
         status.stringValue=NSWorkspace.shared.open(link) ? "已请求打开原对话。请核对标题和登录账号。" : "无法打开链接，请使用复制接续内容。"
